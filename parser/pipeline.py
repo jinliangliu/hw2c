@@ -148,6 +148,7 @@ class HardwarePipeline:
 
         self._netlist_parser = None  # set during run
         self._bom_parser = None
+        self._netlist_error = ""  # last parse error surfaced in run() warnings
         self._passive_extractor = PassiveExtractor()
         self._annotator = SchematicAnnotator()
         self._validator = CrossValidator()
@@ -186,7 +187,10 @@ class HardwarePipeline:
         # ---- 1. Parse netlist (required) ----
         nl_yaml = self._parse_netlist(netlist_path, netlist_text)
         if not nl_yaml:
-            result.warnings.append("No netlist data provided; pipeline aborted.")
+            if self._netlist_error:
+                result.warnings.append(f"Netlist parse failed: {self._netlist_error}")
+            else:
+                result.warnings.append("No netlist data provided; pipeline aborted.")
             return result
 
         result.yaml = nl_yaml
@@ -246,12 +250,14 @@ class HardwarePipeline:
     def _parse_netlist(self, path: Optional[str],
                        text: Optional[str]) -> str:
         """Parse netlist and return H2C YAML string."""
+        self._netlist_error = ""
         if path:
             logger.info("Parsing netlist from file: %s", path)
             try:
                 return parse_netlist(path)
             except (ValueError, FileNotFoundError) as exc:
                 logger.warning("Netlist parse error: %s", exc)
+                self._netlist_error = str(exc)
                 return ""
         if text:
             logger.info("Parsing netlist from string (%d chars)", len(text))
@@ -259,6 +265,7 @@ class HardwarePipeline:
                 return parse_netlist_string(text)
             except ValueError as exc:
                 logger.warning("Netlist parse error: %s", exc)
+                self._netlist_error = str(exc)
                 return ""
         return ""
 

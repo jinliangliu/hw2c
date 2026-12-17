@@ -17,9 +17,47 @@ Usage:
 
 import json
 import itertools
+import re
 from typing import Dict, List, Optional, Tuple, Any
 
 from .netlist_parser import _build_yaml, _is_mcu
+
+
+# ---------------------------------------------------------------------------
+# Pin-map compatibility (legacy vs EasyEDA Pro 2.0 export)
+# ---------------------------------------------------------------------------
+# Legacy exports set both ``number`` and ``name`` to the symbolic pin id
+# (e.g. "PB6", "CS"). EasyEDA Pro 2.0 nets set ``number`` to the package pin
+# number ("1".."64", "A1B12") and keep the symbol pin name in ``name``
+# ("PC11", "PC14-OSC32_IN", "CS#"). The shared builder expects the symbolic id,
+# so resolve it here before nets are reconstructed.
+_MCU_GPIO_RE = re.compile(r"^(P[A-K]\d{1,2})(?![0-9])")
+
+# Nets that are power, clock, reset, boot or debug: an MCU pin on one of these
+# is dedicated on this board and must not be reported as a configurable GPIO.
+_SYSTEM_NET_RE = re.compile(
+    r"^(?:GND|AGND|DGND|PGND|VSS\w*|VDD\w*|VCC\w*|VBAT|VREF\w*|VIN|VUSB"
+    r"|3V3|5V|\+?\d+(?:\.\d+)?V\d*|OSC\w*|NRST|RESET\w*|BOOT0|SWDIO|SWCLK)$",
+    re.I,
+)
+
+
+def _resolve_pin_id(pin_info: dict, pin_key: str, is_mcu: bool) -> Optional[str]:
+    """Return the symbolic pin id the shared builder expects, or None to skip."""
+    name = str(pin_info.get("name", "") or "").strip()
+    number = str(pin_info.get("number", pin_key) or "").strip()
+    # Legacy: number == name (symbolic). Pro 2.0: number is the package pin.
+    raw = number if (number and number == name) else (name or number)
+    if not raw:
+        return None
+    if not is_mcu:
+        return raw
+    match = _MCU_GPIO_RE.match(raw.upper())
+    return match.group(1) if match else None
+
+
+def _is_system_net(net_name: str) -> bool:
+    return bool(_SYSTEM_NET_RE.match(net_name.strip()))
 
 
 # ---------------------------------------------------------------------------
@@ -55,10 +93,20 @@ def parse_netlist_enet(enet_text: str) -> str:
     mcu_ref: Optional[str] = None
 
     for uid, comp_data in components_raw.items():
-        props = comp_data.get("props", {})
-        designator = props.get("Designator", "").strip()
-        value = props.get("Value", "").strip()
-        footprint = props.get("FootprintName", "").strip()
+        props = comp_data.get("props", {}) or {}
+        designator = str(props.get("Designator", "") or "").strip()
+        # EasyEDA Pro 2.0 exports write the part name to "Name" /
+        # "Manufacturer Part" and omit "Value"; legacy exports only had "Value".
+        value = str(
+            props.get("Value")
+            or props.get("Name")
+            or props.get("Manufacturer Part")
+            or props.get("DeviceName")
+            or ""
+        ).strip()
+        footprint = str(
+            props.get("FootprintName") or props.get("Origin Footprint") or ""
+        ).strip()
 
         if not designator:
             continue
@@ -123,15 +171,27 @@ def _reconstruct_nets(
 
     for uid, comp_data in components_raw.items():
         designator = uid_to_ref.get(uid, uid)
-        pin_map = comp_data.get("pinInfoMap", {})
+        pin_map = comp_data.get("pinInfoMap", {}) or {}
+        is_mcu = designator == mcu_ref
+        seen_ids: set = set()
 
         for pin_key, pin_info in pin_map.items():
             if not isinstance(pin_info, dict):
                 continue
-            net_name = pin_info.get("net", "")
+            net_name = str(pin_info.get("net", "") or "").strip()
             if not net_name:  # NC pin
                 continue
-            pin_number = str(pin_info.get("number", pin_key))
+            pin_number = _resolve_pin_id(pin_info, pin_key, is_mcu)
+            if not pin_number:
+                # Non-GPIO system pin (VDD/VSS/VBAT/VREF/...) or unknown name.
+                continue
+            if is_mcu and _is_system_net(net_name):
+                # Dedicated power / crystal / reset / boot / SWD pin on this board.
+                continue
+            if pin_number in seen_ids:
+                # Multi-pad symbols may repeat a pin name (e.g. GND, SHELL).
+                continue
+            seen_ids.add(pin_number)
 
             if net_name not in net_groups:
                 net_groups[net_name] = []

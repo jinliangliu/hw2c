@@ -44,6 +44,8 @@ VALUE_TO_PERIPHERAL: Dict[str, Tuple[str, str]] = {
     "GD25Q128":        ("SPI_Flash_W25Q32", "SPI"),
     "MX25L6433":      ("SPI_Flash_W25Q32", "SPI"),
     "SST26VF":        ("SPI_Flash_W25Q32", "SPI"),
+    # Zetta SPI NOR flashes (no dedicated model yet → Generic fallback)
+    "ZB25VQ":         ("SPI_Flash_Generic", "SPI"),
     # SPI displays
     "ILI9341":        ("SPI_Display_ILI9341", "SPI"),
     "ST7789":         ("SPI_Display_ST7789", "SPI"),
@@ -95,10 +97,11 @@ VALUE_TO_PERIPHERAL: Dict[str, Tuple[str, str]] = {
     "TJA1050":        ("CAN_Transceiver", "FDCAN"),
     "SN65HVD230":     ("CAN_Transceiver", "FDCAN"),
     "MCP2551":        ("CAN_Transceiver", "FDCAN"),
-    # USB
-    "CH340":          ("UART_USB_CH340", "UART"),
-    "CP2102":         ("UART_USB_CP2102", "UART"),
-    "FT232":          ("UART_USB_FT232", "UART"),
+    # USB-UART bridges: no dedicated generator model exists for these parts,
+    # so map them to the supported serial UART device type.
+    "CH340":          ("UART_Serial", "UART"),
+    "CP2102":         ("UART_Serial", "UART"),
+    "FT232":          ("UART_Serial", "UART"),
     # Ethernet
     "W5500":          ("SPI_Ethernet_W5500", "SPI"),
     "ENC28J60":       ("SPI_Ethernet_ENC28J60", "SPI"),
@@ -155,6 +158,8 @@ _STM32G0_PIN_BUS: Dict[str, Tuple[str, int, str]] = {
     "PA10": ("USART1_RX", 1, "USART1"),
     "PB6":  ("USART1_TX", 0, "USART1"),
     "PB7":  ("USART1_RX", 0, "USART1"),
+    "PC4":  ("USART1_TX", 1, "USART1"),
+    "PC5":  ("USART1_RX", 1, "USART1"),
     # USART2
     "PA2":  ("USART2_TX", 1, "USART2"),
     "PA3":  ("USART2_RX", 1, "USART2"),
@@ -174,6 +179,7 @@ _STM32G0_PIN_BUS: Dict[str, Tuple[str, int, str]] = {
     "PB4":  ("SPI1_MISO", 0, "SPI1"),
     "PB5":  ("SPI1_MOSI", 0, "SPI1"),
     # SPI2
+    "PB12": ("SPI2_NSS",  0, "SPI2"),
     "PB13": ("SPI2_SCK",  0, "SPI2"),
     "PB14": ("SPI2_MISO", 0, "SPI2"),
     "PB15": ("SPI2_MOSI", 0, "SPI2"),
@@ -198,6 +204,24 @@ def _is_mcu(value: str) -> bool:
     """Check if a component value looks like an MCU."""
     v = value.upper().strip()
     return v.startswith("STM32") or v.startswith("AT32") or v.startswith("GD32")
+
+
+def _designator_gpio_role(ref: str) -> Optional[str]:
+    """Infer LED / button roles from the reference designator.
+
+    Many schematics carry part numbers as the value (e.g. LED = BL-HB335A-TRE,
+    key = DTS-61K-V), so the value pattern table alone misses them. Reference
+    designator prefixes (LED1, KEY1, WKUP, RST1...) are far more reliable.
+    """
+    prefix_match = re.match(r"^([A-Z]+)", str(ref).strip().upper())
+    if not prefix_match:
+        return None
+    prefix = prefix_match.group(1)
+    if prefix == "LED":
+        return "LED"
+    if prefix in {"KEY", "SW", "BUTTON", "BTN", "WKUP", "WAKE", "RST", "RESET"}:
+        return "BUTTON"
+    return None
 
 
 def _match_peripheral(value: str) -> Optional[Tuple[str, str]]:
@@ -350,13 +374,21 @@ def _build_yaml(
         if ref == mcu_ref:
             continue
         match = _match_peripheral(comp["value"])
+        designator_role = _designator_gpio_role(ref)
+        if match is None and designator_role:
+            # Value is a part number (e.g. BL-HB335A-TRE) → fall back to the
+            # reference designator prefix (LED1 / KEY1 / WKUP / RST1).
+            match = ("GPIO", "GPIO")
+
         if match:
             peri_type, interface = match
 
             if interface == "GPIO":
-                # Determine if it's LED or button
+                # Determine if it's LED or button: designator wins over value
                 v = comp["value"].upper()
-                if any(p in v for p in LED_PATTERNS):
+                if designator_role:
+                    comp["_role"] = designator_role
+                elif any(p in v for p in LED_PATTERNS):
                     comp["_role"] = "LED"
                 elif any(p in v for p in BUTTON_PATTERNS):
                     comp["_role"] = "BUTTON"
@@ -481,7 +513,13 @@ def _build_yaml(
             bus_name = peri_cfg["bus"]
             for pin in pins:
                 if pin.get("label") == f"{bus_name}_NSS":
-                    peri_cfg["cs_pin"] = pin["id"]
+                    if peri_cfg["type"] == "SPI_Flash_Generic":
+                        # Generic model's extra_schema names the field
+                        # "chip_select_pin"; emitting both would be treated as
+                        # two assignments of the same pin by the conflict check.
+                        peri_cfg["chip_select_pin"] = pin["id"]
+                    else:
+                        peri_cfg["cs_pin"] = pin["id"]
                     break
 
     # Build sorted peripheral list

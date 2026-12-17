@@ -473,3 +473,110 @@ def test_pipeline_enet_annotations():
     # That's expected — bus hints should be detected instead
     bus_names = {h.bus_name for h in result.annotations.bus_hints}
     assert "I2C1" in bus_names, f"I2C1 not in bus hints: {bus_names}"
+
+
+# ---------------------------------------------------------------------------
+# EasyEDA Pro 2.0 export: Name instead of Value, package-numbered pins
+# ---------------------------------------------------------------------------
+
+ENET_PRO_V2 = _make_enet({
+    "gge_u2": {
+        "props": {
+            "Designator": "U2",
+            "Name": "STM32G0B1RET6",
+            "Manufacturer Part": "STM32G0B1RET6",
+            "FootprintName": "LQFP-64_10x10mm_P0.5mm",
+        },
+        "pinInfoMap": {
+            "8":  {"name": "VDD/VDDA", "number": "8",  "net": "+3.3V"},
+            "10": {"name": "PF0-OSC_IN", "number": "10", "net": "OSC_IN"},
+            "12": {"name": "PF2-NRST", "number": "12", "net": "NRST"},
+            "1":  {"name": "PA11[PA9]", "number": "1", "net": "USB_DM"},
+            "25": {"name": "PC4", "number": "25", "net": "UART_MCU_TX"},
+            "26": {"name": "PC5", "number": "26", "net": "UART_MCU_RX"},
+            "27": {"name": "PB12", "number": "27", "net": "FLASH_SPI_CS"},
+            "33": {"name": "PB13", "number": "33", "net": "FLASH_SPI_SCK"},
+            "34": {"name": "PB14", "number": "34", "net": "FLASH_SPI_MISO"},
+            "35": {"name": "PB15", "number": "35", "net": "FLASH_SPI_MOSI"},
+            "36": {"name": "PA8", "number": "36", "net": "LED1_NET"},
+            "54": {"name": "PD4", "number": "54", "net": "KEY_1"},
+        },
+    },
+    "gge_u3": {
+        "props": {"Designator": "U3", "Name": "ZB25VQ80ASIG"},
+        "pinInfoMap": {
+            "1": {"name": "CS#", "number": "1", "net": "FLASH_SPI_CS"},
+            "2": {"name": "SO", "number": "2", "net": "FLASH_SPI_MISO"},
+            "5": {"name": "SI", "number": "5", "net": "FLASH_SPI_MOSI"},
+            "6": {"name": "SCLK", "number": "6", "net": "FLASH_SPI_SCK"},
+        },
+    },
+    "gge_u4": {
+        "props": {"Designator": "U4", "Name": "CH340C"},
+        "pinInfoMap": {
+            "2": {"name": "TXD", "number": "2", "net": "UART_MCU_RX"},
+            "3": {"name": "RXD", "number": "3", "net": "UART_MCU_TX"},
+        },
+    },
+    "gge_led": {
+        "props": {"Designator": "LED1", "Name": "BL-HB335A-TRE"},
+        "pinInfoMap": {
+            "1": {"name": "C", "number": "1", "net": "LED1_NET"},
+        },
+    },
+    "gge_key": {
+        "props": {"Designator": "KEY1", "Name": "DTS-61K-V"},
+        "pinInfoMap": {
+            "1": {"name": "1", "number": "1", "net": "KEY_1"},
+        },
+    },
+    "gge_h1": {
+        "props": {"Designator": "H1", "Name": "HDR1x1"},
+        "pinInfoMap": {
+            "1": {"name": "1", "number": "1", "net": "USB_DM"},
+        },
+    },
+})
+
+
+def test_pro_v2_name_fallback_and_pin_ids():
+    """Pro 2.0 uses props.Name and package-numbered pins; GPIO ids are derived."""
+    doc = yaml.safe_load(parse_netlist_enet(ENET_PRO_V2))
+    assert doc["mcu"]["part"] == "STM32G0B1RET6"
+    pins = {p["id"]: p for p in doc["pins"]}
+
+    # Power / crystal / reset pins are not configurable GPIOs and must be skipped.
+    assert not any(p in pins for p in ("VDD/VDDA", "PF0", "PF2", "8", "10", "12"))
+    # Alternate-name suffix and bus suffix are stripped to the GPIO id.
+    assert "PA11" in pins
+    assert "PB12" in pins
+
+    assert pins["PC4"]["function"] == "USART1_TX"
+    assert pins["PC5"]["function"] == "USART1_RX"
+    assert pins["PB12"]["label"] == "SPI2_NSS"
+    assert pins["PB13"]["function"] == "SPI2_SCK"
+    assert pins["PA8"]["label"] == "LED_LED1"
+    assert pins["PD4"]["label"] == "BUTTON_KEY1"
+    assert pins["PD4"]["exti"]["enable"] is True
+
+    peris = {p["name"]: p for p in doc["peripherals"]}
+    flash = peris["zb25vq80asig"]
+    assert flash["type"] == "SPI_Flash_Generic"
+    assert flash["bus"] == "SPI2"
+    assert flash["chip_select_pin"] == "PB12"
+    assert "cs_pin" not in flash
+
+    uart = peris["ch340c"]
+    assert uart["type"] == "UART_Serial"
+    assert uart["bus"] == "USART1"
+
+
+def test_pro_v2_generates_valid_yaml_via_pipeline():
+    from parser.pipeline import run_pipeline
+
+    result = run_pipeline(netlist_text=ENET_PRO_V2)
+    assert result.yaml
+    assert not result.warnings
+    doc = yaml.safe_load(result.yaml)
+    assert doc["mcu"]["part"] == "STM32G0B1RET6"
+    assert any(p["id"] == "PB12" for p in doc["pins"])
